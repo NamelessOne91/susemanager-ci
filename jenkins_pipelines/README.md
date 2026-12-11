@@ -51,7 +51,8 @@ Contains the shared Groovy pipeline scripts reused across multiple jobs:
 | File                                       | Purpose                              |
 |--------------------------------------------|--------------------------------------|
 | `pipeline-build-validation.groovy`         | Standard BV pipeline (deploy + test) |
-| `pipeline-build-validation-cloud.groovy`   | BV pipeline for AWS and Azure deployments (`cloud` parameter) |
+| `pipeline-build-validation-cloud.groovy`   | BV pipeline for AWS, Azure and GCE deployments (`cloud` parameter) |
+| `pipeline-build-validation-gce-infra.groovy` | Shared GCE infrastructure (networks, bastion, private mirror) for the GCE BV pipelines |
 | `pipeline-build-validation-aws-mirror.groovy` | Shared AWS infrastructure (VPC, bastion, private mirror) for the AWS BV pipelines |
 | `pipeline-build-validation-cleanup.groovy` | Standalone cleanup pipeline for BV   |
 | `pipeline-personal.groovy`                 | Personal CI pipeline                 |
