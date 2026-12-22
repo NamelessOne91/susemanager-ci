@@ -1,0 +1,291 @@
+// Mandatory variables for terracumber
+variable "URL_PREFIX" {
+  type    = string
+  default = "https://jenkins.mgr.suse.de/job/manager-5.2-qe-build-validation-GCE/"
+}
+
+// Not really used as this is for --runall parameter, and we run cucumber step by step
+variable "CUCUMBER_COMMAND" {
+  type    = string
+  default = "export PRODUCT='SUSE-Manager' && run-testsuite"
+}
+
+variable "CUCUMBER_GITREPO" {
+  type    = string
+  default = "https://github.com/SUSE/spacewalk.git"
+}
+
+variable "CUCUMBER_BRANCH" {
+  type    = string
+  default = "Manager-5.2"
+}
+
+variable "CUCUMBER_RESULTS" {
+  type    = string
+  default = "/root/spacewalk/testsuite"
+}
+
+variable "MAIL_SUBJECT" {
+  type    = string
+  default = "Results Manager5.2-GCE-BV $status: $tests scenarios ($failures failed, $errors errors, $skipped skipped, $passed passed)"
+}
+
+variable "MAIL_TEMPLATE" {
+  type    = string
+  default = "../mail_templates/mail-template-jenkins.txt"
+}
+
+variable "MAIL_SUBJECT_ENV_FAIL" {
+  type    = string
+  default = "Results Manager5.2-GCE-BV: Environment setup failed"
+}
+
+variable "MAIL_TEMPLATE_ENV_FAIL" {
+  type    = string
+  default = "../mail_templates/mail-template-jenkins-env-fail.txt"
+}
+
+variable "MAIL_FROM" {
+  type    = string
+  default = "galaxy-noise@suse.de"
+}
+
+variable "MAIL_TO" {
+  type    = string
+  default = "galaxy-noise@suse.de"
+}
+
+variable "GIT_USER" {
+  type    = string
+  default = null // Not needed for master, as it is public
+}
+
+variable "GIT_PASSWORD" {
+  type    = string
+  default = null // Not needed for master, as it is public
+}
+
+// sumaform specific variables
+// Project of the shared infrastructure, where the environment is deployed too
+variable "PROJECT" {
+  type = string
+  validation {
+    condition     = var.PROJECT != ""
+    error_message = "PROJECT is required."
+  }
+}
+
+// Zone of the shared infrastructure: its region is the one of the subnetworks
+variable "ZONE" {
+  type = string
+}
+
+// Prefix of the shared infrastructure deployed by gce_infra.tf (manager-build-validation-GCE-infra)
+variable "INFRA_NAME_PREFIX" {
+  type    = string
+  default = "mlm-bv-gce-"
+}
+
+// Private address of the GCE mirror deployed by gce_infra.tf (see the description of the last manager-build-validation-GCE-infra build).
+// Required: without it BYOS repositories fall back to dist.suse.de/ibs, unreachable from GCE
+variable "MIRROR" {
+  type = string
+  validation {
+    condition     = var.MIRROR != ""
+    error_message = "MIRROR is required: dist.suse.de is not reachable from GCE."
+  }
+}
+
+variable "NAME_PREFIX" {
+  type = string
+}
+
+variable "KEY_FILE" {
+  type    = string
+  default = "/home/jenkins/.ssh/testing-suma.pem"
+}
+
+// Public half of KEY_FILE, installed on the instances
+variable "PUBLIC_KEY_FILE" {
+  type = string
+}
+
+variable "SCC_USER" {
+  type    = string
+  default = null
+}
+
+variable "SCC_PASSWORD" {
+  type    = string
+  default = null
+}
+
+variable "SLES_REGISTRATION_CODE" {
+  type    = string
+  default = null
+}
+
+variable "SERVER_ADDITIONAL_REPOS" {
+  type        = map(string)
+  description = "extra server repositories in the form {label = \"url\"}"
+  default     = {}
+}
+
+// Set by prepare_tfvars.py from custom_repositories, unused: there is no proxy on GCE yet
+variable "PROXY_ADDITIONAL_REPOS" {
+  type        = map(string)
+  description = "extra proxy repositories in the form {label = \"url\"}"
+  default     = {}
+}
+
+variable "ENVIRONMENT_CONFIGURATION" {
+  description = "Environment declaration"
+}
+
+locals {
+  empty_minion_config = { ids = [], hostnames = [], macaddrs = [], private_macs = [], ipaddrs = [] }
+  empty_proxy_config  = { hostname = null }
+  // a zone is its region plus a "-<letter>" suffix
+  region = regex("^(.*)-[a-z]$", var.ZONE)[0]
+}
+
+// Credentials are taken from GOOGLE_APPLICATION_CREDENTIALS
+provider "google" {
+  project = var.PROJECT
+  zone    = var.ZONE
+}
+
+// Look up the subnetworks and the bastion created by gce_infra.tf
+data "google_compute_subnetwork" "infra" {
+  for_each = toset(["public", "private", "private-additional"])
+  name     = "${var.INFRA_NAME_PREFIX}${each.key}-sn"
+  region   = local.region
+}
+
+data "google_compute_instance" "bastion" {
+  name = "${var.INFRA_NAME_PREFIX}bastion"
+}
+
+module "base" {
+  source      = "./modules/base"
+  cc_username = var.SCC_USER
+  cc_password = var.SCC_PASSWORD
+  name_prefix = var.NAME_PREFIX
+  mirror      = var.MIRROR
+  testsuite   = true
+  use_avahi   = false
+  // The sumaform default ~/.ssh/id_ed25519.pub does not exist on Jenkins agents: hosts get the controller key per module
+  ssh_key_path = null
+  provider_settings = {
+    key_file            = var.KEY_FILE
+    public_key_location = var.PUBLIC_KEY_FILE
+
+    create_network                = false
+    public_subnetwork             = data.google_compute_subnetwork.infra["public"].self_link
+    private_subnetwork            = data.google_compute_subnetwork.infra["private"].self_link
+    private_additional_subnetwork = data.google_compute_subnetwork.infra["private-additional"].self_link
+    bastion_host                  = data.google_compute_instance.bastion.network_interface[0].access_config[0].nat_ip
+  }
+}
+
+module "server" {
+  source             = "./modules/server_containerized"
+  base_configuration = module.base.configuration
+  mirror_nfs_server  = false
+  name               = var.ENVIRONMENT_CONFIGURATION.server_containerized.name
+  // GCE has no SUSE Multi-Linux Manager images: the server runs on BYOS SLES 15 SP7
+  image                = "sles15sp7o"
+  main_disk_size       = 100
+  repository_disk_size = 1000
+  database_disk_size   = 0
+  // The server is not registered to SCC and takes its product repositories from the GCE mirror (MIRROR)
+  product_version = "5.2-released"
+
+  auto_accept                    = false
+  monitored                      = false
+  disable_firewall               = false
+  allow_postgres_connections     = false
+  skip_changelog_import          = false
+  mgr_sync_autologin             = false
+  create_sample_channel          = false
+  create_sample_activation_key   = false
+  create_sample_bootstrap_script = false
+  publish_private_ssl_key        = false
+  use_os_released_updates        = false
+  disable_download_tokens        = false
+  large_deployment               = false
+  provision                      = true
+  ssh_key_path                   = "./salt/controller/id_ed25519.pub"
+
+  additional_repos = var.SERVER_ADDITIONAL_REPOS
+}
+
+module "sles15sp7_minion" {
+  source                  = "./modules/minion"
+  count                   = lookup(var.ENVIRONMENT_CONFIGURATION, "sles15sp7_minion", null) != null ? 1 : 0
+  base_configuration      = module.base.configuration
+  name                    = var.ENVIRONMENT_CONFIGURATION.sles15sp7_minion.name
+  image                   = "sles15sp7o"
+  server_configuration    = module.server.configuration
+  sles_registration_code  = var.SLES_REGISTRATION_CODE
+  auto_connect_to_master  = false
+  use_os_released_updates = false
+  ssh_key_path            = "./salt/controller/id_ed25519.pub"
+  provider_settings = {
+    machine_type = "e2-medium"
+  }
+}
+
+module "sles15sp7_sshminion" {
+  source                  = "./modules/sshminion"
+  count                   = lookup(var.ENVIRONMENT_CONFIGURATION, "sles15sp7_sshminion", null) != null ? 1 : 0
+  base_configuration      = module.base.configuration
+  name                    = var.ENVIRONMENT_CONFIGURATION.sles15sp7_sshminion.name
+  image                   = "sles15sp7o"
+  sles_registration_code  = var.SLES_REGISTRATION_CODE
+  use_os_released_updates = false
+  ssh_key_path            = "./salt/controller/id_ed25519.pub"
+  provider_settings = {
+    machine_type = "e2-medium"
+  }
+}
+
+module "controller" {
+  source             = "./modules/controller"
+  name               = "controller"
+  base_configuration = module.base.configuration
+  provider_settings = {
+    machine_type = "e2-standard-4"
+  }
+
+  swap_file_size            = null
+  no_mirror                 = true
+  is_using_build_image      = false
+  is_using_scc_repositories = false
+  // Cucumber repository configuration for the controller
+  git_username = var.GIT_USER
+  git_password = var.GIT_PASSWORD
+  git_repo     = var.CUCUMBER_GITREPO
+  branch       = var.CUCUMBER_BRANCH
+
+  server_configuration = module.server.configuration
+  proxy_configuration  = local.empty_proxy_config
+
+  sles15sp7_minion_configuration    = length(module.sles15sp7_minion) > 0 ? module.sles15sp7_minion[0].configuration : local.empty_minion_config
+  sles15sp7_sshminion_configuration = length(module.sles15sp7_sshminion) > 0 ? module.sles15sp7_sshminion[0].configuration : local.empty_minion_config
+}
+
+output "bastion_public_name" {
+  value = lookup(module.base.configuration, "bastion_host", null)
+}
+
+output "configuration" {
+  sensitive = true
+  value = {
+    controller = module.controller.configuration
+    server     = module.server.configuration
+    bastion = {
+      hostname = lookup(module.base.configuration, "bastion_host", null)
+    }
+  }
+}

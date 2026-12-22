@@ -8,12 +8,13 @@ def run(params) {
             env.resultdirbuild = "${resultdir}/${BUILD_NUMBER}"
             // Read from getNodesHandler(), which only sees the job parameters
             env.terraform_bin = params.bin_path
-            // Cloud the environment is deployed to: aws (default) or azure. Only the deployment differs, the test stages are the same
+            // Cloud the environment is deployed to: aws (default), azure or gce. Only the deployment differs, the test stages are the same
             String cloud = params.cloud ?: 'aws'
             // Read from getNodesHandler() too
             env.tf_dir = "${resultdir}/sumaform-${cloud}"
             String tf_dir = env.tf_dir
-            // Azure: exports the ARM_* variables of the azure-secrets credential without echoing them. AWS reads AWS_SHARED_CREDENTIALS_FILE directly
+            // Azure: exports the ARM_* variables of the azure-secrets credential without echoing them.
+            // AWS reads AWS_SHARED_CREDENTIALS_FILE directly, GCE GOOGLE_APPLICATION_CREDENTIALS
             def cloudInit = cloud == 'azure' ? 'set +x; set -a; . "${AZURE_SECRETS_FILE}"; set +a; set -x' : 'true'
             env.exports = "export BUILD_NUMBER=${BUILD_NUMBER}; export BUILD_VALIDATION=true; export CUCUMBER_PUBLISH_QUIET=true;"
 
@@ -65,9 +66,11 @@ def run(params) {
             def json_generator_version = params.json_generator_version ?: ''
 
             env.common_params = "--outputdir ${resultdir} --tf susemanager-ci/terracumber_config/tf_files/${params.tf_file} --gitfolder ${tf_dir} --bastion_ssh_key ${params.key_file} --terraform-bin ${params.bin_path}"
+            // terracumber defaults to the AWS bastion user (ec2-user)
             if (cloud == 'azure') {
-                // terracumber defaults to the AWS bastion user (ec2-user)
                 env.common_params = "${common_params} --bastion_user azureuser"
+            } else if (cloud == 'gce') {
+                env.common_params = "${common_params} --bastion_user sumaform"
             }
 
             //Capybara configuration
@@ -109,10 +112,10 @@ def run(params) {
 
 
                 if (params.must_deploy) {
-                    stage("Deploy ${cloud == 'azure' ? 'Azure' : 'AWS'} with MU") {
-                        // Azure: BYOS repositories would otherwise fall back to dist.suse.de/ibs, unreachable from Azure
-                        if (cloud == 'azure' && !mirror_hostname) {
-                            error("mirror_hostname is required for Azure deployments")
+                    stage("Deploy ${[aws: 'AWS', azure: 'Azure', gce: 'GCE'][cloud]} with MU") {
+                        // Azure and GCE: BYOS repositories would otherwise fall back to dist.suse.de/ibs, unreachable from there
+                        if (cloud != 'aws' && !mirror_hostname) {
+                            error("mirror_hostname is required for ${cloud} deployments")
                         }
                         // Generate custom_repositories.json file in the workspace from the value passed by parameter
                         if (params.custom_repositories?.trim()) {
@@ -140,14 +143,19 @@ def run(params) {
 
                         def NAME_PREFIX = env.JOB_NAME.toLowerCase().replace('.', '-')
                         // Deploy into the shared infrastructure (network, bastion) created by the infra pipeline of the cloud
-                        def cloud_configuration
-                        if (cloud == 'azure') {
-                            // Azure installs the public half of key_file on the instances
+                        def cloud_configuration = ""
+                        if (cloud != 'aws') {
+                            // Azure and GCE install the public half of key_file on the instances
                             def public_key_file = "${tf_dir}/key_file.pub"
                             sh "ssh-keygen -y -f ${params.key_file} > ${public_key_file}"
-                            cloud_configuration = "LOCATION = \"${params.azure_location}\"\n" +
-                                    "RESOURCE_GROUP_NAME = \"${params.resource_group_name}\"\n" +
-                                    "PUBLIC_KEY_FILE = \"${public_key_file}\"\n"
+                            cloud_configuration = "PUBLIC_KEY_FILE = \"${public_key_file}\"\n"
+                        }
+                        if (cloud == 'azure') {
+                            cloud_configuration += "LOCATION = \"${params.azure_location}\"\n" +
+                                    "RESOURCE_GROUP_NAME = \"${params.resource_group_name}\"\n"
+                        } else if (cloud == 'gce') {
+                            cloud_configuration += "PROJECT = \"${params.gce_project}\"\n" +
+                                    "ZONE = \"${params.gce_zone}\"\n"
                         } else {
                             cloud_configuration = "REGION = \"${params.aws_region}\"\n" +
                                     "AVAILABILITY_ZONE = \"${params.aws_availability_zone}\"\n" +
@@ -163,7 +171,10 @@ def run(params) {
                         scriptArgs += " --inject CUCUMBER_GITREPO=${params.cucumber_gitrepo}"
                         scriptArgs += " --inject CUCUMBER_BRANCH=${params.cucumber_ref}"
                         scriptArgs += " --inject MIRROR=${mirror_hostname}"
-                        scriptArgs += " --inject ARCHITECTURE=${params.architecture}"
+                        // GCE has x86_64 images only, and no architecture parameter
+                        if (params.architecture) {
+                            scriptArgs += " --inject ARCHITECTURE=${params.architecture}"
+                        }
                         if (cloud == 'aws') {
                             scriptArgs += " --inject SERVER_AMI=${server_ami}"
                             scriptArgs += " --inject PROXY_AMI=${proxy_ami}"
@@ -174,7 +185,7 @@ def run(params) {
                         }
 
                         // Deploying the server using MU repositories. Every run deploys fresh hosts
-                        def taint = cloud == 'azure' ? '.*(azurerm_linux_virtual_machine|azurerm_managed_disk).*' : '.*(domain|main_disk).*'
+                        def taint = [azure: '.*(azurerm_linux_virtual_machine|azurerm_managed_disk).*', gce: '^module\\..*(google_compute_instance|google_compute_disk)\\..*'][cloud] ?: '.*(domain|main_disk).*'
                         sh "python3 ${tfvarsPrepareScript} ${scriptArgs}"
 
                         withCreds {
